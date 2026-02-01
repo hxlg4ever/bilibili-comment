@@ -1,15 +1,16 @@
 # filename: main.py (已更新)
-import re
-import sys
-import requests
-import json
-import hashlib
-import urllib.parse
-import time
 import datetime
-import pandas as pd
-import subprocess
+import hashlib
+import json
 import platform  # 导入 platform 模块来判断操作系统
+import random  # 用于生成随机间隔
+import re
+import subprocess
+import sys
+import time
+import urllib.parse
+
+import pandas as pd
 
 # 根据操作系统导入不同的模块
 if platform.system() == "Windows":
@@ -290,15 +291,21 @@ def process_and_notify_comment(reply, oid, seen_ids, parent_user_name=None):
 
 def wait_with_manual_trigger(interval_seconds):
     """
-    等待指定的秒数，同时监听用户的 Enter 键以立即触发。
+    等待指定的秒数（含随机偏移），同时监听用户的 Enter 键以立即触发。
     此版本兼容 Windows 和类 Unix 系统。
     """
-    minutes = interval_seconds // 60
-    seconds = interval_seconds % 60
+    # 添加随机间隔：基础间隔 ± 30% 的随机偏移，避免被平台判定为爬虫
+    random_offset = random.uniform(-0.2, 0.2) * interval_seconds
+    actual_interval = max(1, int(interval_seconds + random_offset))  # 确保至少1秒
+    
+    minutes = actual_interval // 60
+    seconds = actual_interval % 60
     wait_message = f"等待 {minutes} 分钟 {seconds} 秒后" if minutes > 0 else f"等待 {seconds} 秒后"
 
-    print(f"\n所有视频检查完毕。{wait_message}进行下一轮检查...")
+    print(f"\n所有视频检查完毕。{wait_message}进行下一轮检查...（含随机偏移）")
     print("您可以随时按下 [Enter] 键来立即开始下一轮检查。")
+    
+    interval_seconds = actual_interval  # 使用带随机偏移的实际间隔
 
     start_time = time.time()
     while time.time() - start_time < interval_seconds:
@@ -423,16 +430,13 @@ if __name__ == "__main__":
         # 获取监控间隔
         interval_minutes = 5
         try:
-            user_input = input(f"\n请输入检查间隔（分钟，直接按 Enter 使用默认值 {interval_minutes} 分钟）: ").strip()
+            user_input = input(f"\n请输入检查间隔（秒，直接按 Enter 使用默认值 {interval_minutes} 秒）: ").strip()
             if user_input:
                 interval_minutes = float(user_input)
         except ValueError:
-            print(f"输入无效，将使用默认值 {interval_minutes} 分钟。")
+            print(f"输入无效，将使用默认值 {interval_minutes} 秒。")
 
-        interval_seconds = int(interval_minutes * 60)
-        if interval_seconds < 30:
-            print("警告：时间间隔过短，已自动设为最低 30 秒，以避免请求过于频繁。")
-            interval_seconds = 30
+        interval_seconds = int(interval_minutes)
 
         # vvv 新增：Webhook 开关逻辑 vvv
         webhook_enabled = False

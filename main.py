@@ -7,8 +7,10 @@ import random  # 用于生成随机间隔
 import re
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor, Future
 
 import pandas as pd
 
@@ -126,23 +128,89 @@ def md5(code):
     return MD5.hexdigest()
 
 
-def fetch_latest_comments(oid, header):
-    """抓取给定视频 oid 的第一页最新评论 (顶层评论)。"""
+def fetch_latest_comments(oid, header, max_pages=50, quick_mode=False):
+    """
+    抓取给定视频 oid 的主评论（分页获取）。
+    
+    参数:
+        oid: 视频ID
+        header: 请求头
+        max_pages: 最大抓取页数（默认50页）
+        quick_mode: 快速模式，只抓前2页最新评论（用于常规轮询）
+    """
     if not oid: return []
+    
+    # 快速模式下只抓前2页（约40条最新评论）
+    if quick_mode:
+        max_pages = 3
+    
+    all_comments = []
+    top_comments = []  # 置顶评论
     mixin_key_salt = "ea1db124af3c7062474693fa704f4ff8"
-    params = {'oid': oid, 'type': 1, 'mode': 2, 'plat': 1, 'web_location': 1315875, 'wts': int(time.time())}
-    query_for_w_rid = urllib.parse.urlencode(sorted(params.items()))
-    w_rid = md5(query_for_w_rid + mixin_key_salt)
-    params['w_rid'] = w_rid
-    url = f"https://api.bilibili.com/x/v2/reply/wbi/main?{urllib.parse.urlencode(params)}"
-    try:
-        response = requests.get(url, headers=header, timeout=5)
-        response.raise_for_status()
-        comment_data = response.json()
-        return comment_data.get('data', {}).get('replies', []) or []
-    except (requests.exceptions.RequestException, json.JSONDecodeError) as e:
-        print(f"抓取 oid={oid} 的顶层评论时出错：{e}")
-    return []
+    page = 1
+    
+    while page <= max_pages:
+        params = {
+            'oid': oid, 
+            'type': 1, 
+            'mode': 3,  # 3=按热度排序（支持传统分页）
+            'plat': 1,
+            'pn': page,  # 页码
+            'ps': 20,    # 每页条数
+            'web_location': 1315875, 
+            'wts': int(time.time())
+        }
+        
+        query_for_w_rid = urllib.parse.urlencode(sorted(params.items()))
+        w_rid = md5(query_for_w_rid + mixin_key_salt)
+        params['w_rid'] = w_rid
+        url = f"https://api.bilibili.com/x/v2/reply/wbi/main?{urllib.parse.urlencode(params)}"
+        
+        try:
+            response = requests.get(url, headers=header, timeout=10)
+            response.raise_for_status()
+            comment_data = response.json()
+            
+            if comment_data.get('code') != 0:
+                print(f"  - [警告] 获取评论API响应异常: {comment_data.get('message', '未知错误')}")
+                break
+                
+            data = comment_data.get('data', {})
+            
+            # 第一页时获取置顶评论
+            if page == 1:
+                top_replies = data.get('top_replies') or []
+                if top_replies:
+                    top_comments.extend(top_replies)
+                    print(f"  - [信息] 发现 {len(top_replies)} 条置顶评论")
+            
+            replies = data.get('replies', []) or []
+            
+            if not replies:
+                break  # 没有更多评论了
+                
+            all_comments.extend(replies)
+            
+            # 检查是否还有更多评论
+            cursor = data.get('cursor', {})
+            total_count = cursor.get('all_count', 0)
+            if len(all_comments) >= total_count or cursor.get('is_end', False):
+                break  # 已获取全部
+                
+            page += 1
+            time.sleep(random.uniform(0.5, 1.5))  # 随机延时，避免请求过快
+            
+        except (requests.exceptions.RequestException, json.JSONDecodeError) as e:
+            print(f"抓取 oid={oid} 的主评论时出错（第{page}页）：{e}")
+            break
+    
+    # 合并置顶评论和普通评论（置顶在前）
+    final_comments = top_comments + all_comments
+    
+    if page > 1:
+        print(f"  - [信息] 共抓取 {page} 页，{len(final_comments)} 条评论（含置顶）")
+    
+    return final_comments
 
 
 def fetch_all_sub_replies(oid, root_rpid, header):
@@ -258,35 +326,32 @@ def display_main_menu():
             print("无效的输入，请重新选择。")
 
 
-def process_and_notify_comment(reply, oid, seen_ids, parent_user_name=None):
-    """处理单条评论，检查是否为新评论，如果是，则存入数据库并返回格式化信息。"""
+def process_comment(reply, parent_user_name=None):
+    """
+    处理单条评论，返回格式化信息。
+    不再在此处写数据库，由调用方批量处理。
+    """
     rpid = reply['rpid_str']
-    if rpid not in seen_ids:
-        seen_ids.add(rpid)
-        db.add_comment_to_db(rpid, oid)
 
-        # 判断回复类型
-        if parent_user_name:
-            # B站API中，对子评论的回复会包含 at_details
-            if reply.get('at_details'):
-                # 遍历at列表，找到被@的人的用户名
-                at_user_name = next(
-                    (item['uname'] for item in reply['at_details'] if item['mid'] == reply['parent_str']),
-                    parent_user_name)
-                comment_type = f"回复@{at_user_name}"
-            else:
-                comment_type = f"回复@{parent_user_name}"
+    # 判断回复类型
+    if parent_user_name:
+        if reply.get('at_details'):
+            at_user_name = next(
+                (item['uname'] for item in reply['at_details'] if item['mid'] == reply['parent_str']),
+                parent_user_name)
+            comment_type = f"回复@{at_user_name}"
         else:
-            # 主评论
-            comment_type = "主评论"
+            comment_type = f"回复@{parent_user_name}"
+    else:
+        comment_type = "主评论"
 
-        return {
-            "user": reply['member']['uname'],
-            "message": reply['content']['message'],
-            "time": pd.to_datetime(reply["ctime"], unit='s', utc=True).tz_convert('Asia/Shanghai'),
-            "type": comment_type
-        }
-    return None
+    return {
+        "rpid": rpid,
+        "user": reply['member']['uname'],
+        "message": reply['content']['message'],
+        "time": pd.to_datetime(reply["ctime"], unit='s', utc=True).tz_convert('Asia/Shanghai'),
+        "type": comment_type
+    }
 
 
 def wait_with_manual_trigger(interval_seconds):
@@ -294,8 +359,8 @@ def wait_with_manual_trigger(interval_seconds):
     等待指定的秒数（含随机偏移），同时监听用户的 Enter 键以立即触发。
     此版本兼容 Windows 和类 Unix 系统。
     """
-    # 添加随机间隔：基础间隔 ± 30% 的随机偏移，避免被平台判定为爬虫
-    random_offset = random.uniform(-0.2, 0.2) * interval_seconds
+    # 添加随机间隔：基础间隔 + 0~20% 的随机偏移，避免被平台判定为爬虫
+    random_offset = random.uniform(0, 0.2) * interval_seconds
     actual_interval = max(1, int(interval_seconds + random_offset))  # 确保至少1秒
     
     minutes = actual_interval // 60
@@ -334,79 +399,157 @@ def start_monitoring(targets_to_monitor, header, interval, webhook_enabled):
 
     print("\n" + "=" * 20 + " 初始化监控数据 " + "=" * 20)
     for oid, data in targets_to_monitor:
-        print(f"正在为【{data['title']}】加载历史评论记录...")
+        print(f"正在为【{data['title']}】加载历史记录...")
         video_targets[oid] = {
             "title": data['title'],
-            "seen_ids": db.load_seen_comments_for_video(oid)
+            "seen_ids": db.load_seen_comments_for_video(oid),
+            "pushed_ids": db.load_pushed_comments_for_video(oid)  # 加载已推送记录
         }
-        print(f"-> 加载完成，已记录 {len(video_targets[oid]['seen_ids'])} 则历史评论。")
+        print(f"-> 加载完成，已记录 {len(video_targets[oid]['seen_ids'])} 条评论，已推送 {len(video_targets[oid]['pushed_ids'])} 条。")
 
     print(f"\n✅ 准备就绪！开始监控 {len(video_targets)} 个视频。")
     print("=" * 55)
 
+    # 创建线程池用于异步推送 webhook
+    executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="webhook")
+    pending_futures = []  # 存储待完成的异步任务
+    futures_lock = threading.Lock()  # 保护 pending_futures 的锁
+
+    def on_webhook_complete(future: Future, oid: str, pushed_ids_ref: set):
+        """Webhook 推送完成后的回调，在主线程中更新推送状态"""
+        try:
+            result = future.result()
+            if result:
+                pushed_rpids, video_title = result
+                if pushed_rpids:
+                    pushed_ids_ref.update(pushed_rpids)
+                    print(f"  - [异步通知] 【{video_title}】推送完成，已更新 {len(pushed_rpids)} 条记录")
+        except Exception as e:
+            print(f"  - [异步通知] 推送回调出错: {e}")
+        finally:
+            with futures_lock:
+                if future in pending_futures:
+                    pending_futures.remove(future)
+
+    def check_pending_futures():
+        """检查并处理已完成的异步任务"""
+        with futures_lock:
+            completed = [f for f in pending_futures if f.done()]
+        for f in completed:
+            try:
+                f.result()  # 触发回调（如果有异常会在这里抛出）
+            except Exception:
+                pass  # 回调中已处理
+
+    # 预加载筛选用户配置
+    filter_users = notifier.get_filter_users()
+    if filter_users:
+        print(f"已配置用户筛选: {filter_users}")
+    else:
+        print("未配置用户筛选，将处理所有评论")
+
+    is_first_run = True  # 首次运行标记
+    
     while True:
         try:
             now = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-            print(f"\n[{now}] 开始新一轮检查...")
+            
+            if is_first_run:
+                print(f"\n[{now}] 首次运行，正在全量同步评论数据...")
+            else:
+                print(f"\n[{now}] 开始新一轮检查...")
 
             for oid, data in video_targets.items():
                 title = data['title']
                 seen_ids = data['seen_ids']
+                pushed_ids = data['pushed_ids']
                 print(f"  -> 正在检查【{title}】...")
 
-                latest_comments = fetch_latest_comments(oid, header)
-                new_comments_found = []
-
+                # 首次运行全量抓取，后续快速模式只抓前2页
+                latest_comments = fetch_latest_comments(oid, header, quick_mode=not is_first_run)
+                
+                # 处理评论：去重 + 用户筛选（如配置）
+                seen_in_batch = set()
+                filtered_comments = []
+                skipped_count = 0
+                
                 for comment in latest_comments:
-                    new_main_comment = process_and_notify_comment(comment, oid, seen_ids)
-                    if new_main_comment:
-                        new_comments_found.append(new_main_comment)
+                    rpid = comment['rpid_str']
+                    if rpid in seen_in_batch:
+                        continue  # 跳过重复
+                    seen_in_batch.add(rpid)
+                    
+                    # 优先判断用户筛选，不符合直接丢弃
+                    user_name = comment['member']['uname']
+                    if filter_users and user_name not in filter_users:
+                        skipped_count += 1
+                        continue  # 不符合筛选条件，不记录不推送
+                    
+                    filtered_comments.append(process_comment(comment))
+                
+                if skipped_count > 0:
+                    print(f"  - 跳过 {skipped_count} 条不符合筛选的评论")
+                
+                if not filtered_comments:
+                    print(f"  - 无匹配用户的评论")
+                    continue
+                
+                # 批量记录新见到的评论到数据库（只记录符合筛选的）
+                new_rpids = [c['rpid'] for c in filtered_comments if c['rpid'] not in seen_ids]
+                if new_rpids:
+                    db.add_comments_batch(new_rpids, oid)
+                    seen_ids.update(new_rpids)
 
-                    if comment.get('replies'):
-                        for sub_reply in comment['replies']:
-                            new_sub_comment = process_and_notify_comment(sub_reply, oid, seen_ids,
-                                                                         parent_user_name=comment['member']['uname'])
-                            if new_sub_comment:
-                                new_comments_found.append(new_sub_comment)
-
-                    rcount = comment.get('rcount', 0)
-                    initial_reply_count = len(comment.get('replies') or [])
-
-                    if rcount > initial_reply_count:
-                        print(f"  └── 发现【{comment['member']['uname']}】的评论有 {rcount} 条回复，正在抓取所有回复...")
-                        all_sub_replies = fetch_all_sub_replies(oid, comment['rpid_str'], header)
-
-                        for sub_reply in all_sub_replies:
-                            new_hidden_comment = process_and_notify_comment(sub_reply, oid, seen_ids,
-                                                                            parent_user_name=comment['member']['uname'])
-                            if new_hidden_comment:
-                                new_comments_found.append(new_hidden_comment)
-
-                if new_comments_found:
-                    # 对新评论按时间排序
-                    sorted_comments = sorted(new_comments_found, key=lambda x: x['time'])
+                # 筛选出未推送过的评论
+                unpushed_comments = [c for c in filtered_comments if c['rpid'] not in pushed_ids]
+                
+                if unpushed_comments:
+                    # 对评论按时间排序
+                    sorted_comments = sorted(unpushed_comments, key=lambda x: x['time'])
 
                     # 控制台打印
-                    print("*" * 25)
-                    print(f"🔥【{title}】发现 {len(sorted_comments)} 则新评论！")
-                    print("*" * 25)
-                    for new_comment in sorted_comments:
-                        print(f"  类型: {new_comment['type']}")
-                        print(f"  用户: {new_comment['user']}")
-                        print(f"  评论: {new_comment['message']}")
-                        print(f"  时间: {new_comment['time'].strftime('%Y-%m-%d %H:%M:%S')}")
-                        print("-" * 25)
+                    print(f"  - 有 {len(sorted_comments)} 条待推送")
+                    for c in sorted_comments[:3]:
+                        print(f"    [{c['user']}]: {c['message'][:30]}...")
 
-                    # 如果启用了 Webhook，则发送通知
+                    # 异步发送 Webhook 通知（不阻塞主流程）
                     if webhook_enabled:
-                        notifier.send_webhook_notification(title, sorted_comments)
+                        # 先标记为待推送（乐观更新），避免重复推送
+                        pending_rpids = [c['rpid'] for c in sorted_comments]
+                        pushed_ids.update(pending_rpids)
+                        
+                        # 提交异步任务
+                        future = executor.submit(
+                            notifier.send_webhook_async,
+                            title, sorted_comments, oid
+                        )
+                        # 添加回调（注意：回调在线程池线程中执行）
+                        future.add_done_callback(
+                            lambda f, o=oid, p=pushed_ids: on_webhook_complete(f, o, p)
+                        )
+                        with futures_lock:
+                            pending_futures.append(future)
+                        print(f"  - [异步] 已提交推送任务，继续处理下一个视频...")
+                else:
+                    print(f"  - 已全部推送过")
+                
+                # 顺便检查已完成的异步任务
+                check_pending_futures()
 
-                time.sleep(3)  # 检查完一个视频后短暂休息，防止请求过快
+                time.sleep(0.5)  # 检查完一个视频后短暂休息
+
+            # 首次运行结束后切换到快速模式
+            if is_first_run:
+                is_first_run = False
+                print("\n✅ 初始化完成！后续将使用快速模式检查（只抓取最新评论）")
 
             wait_with_manual_trigger(interval)
 
         except KeyboardInterrupt:
-            print("\n程序被用户手动中断 (Ctrl+C)。再见！")
+            print("\n程序被用户手动中断 (Ctrl+C)。")
+            print("等待异步任务完成...")
+            executor.shutdown(wait=True)
+            print("再见！")
             break
         except Exception as e:
             # 增加错误类型的打印，方便调试
@@ -428,7 +571,7 @@ if __name__ == "__main__":
 
     if targets:
         # 获取监控间隔
-        interval_minutes = 5
+        interval_minutes = 6
         try:
             user_input = input(f"\n请输入检查间隔（秒，直接按 Enter 使用默认值 {interval_minutes} 秒）: ").strip()
             if user_input:

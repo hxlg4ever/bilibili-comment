@@ -39,6 +39,7 @@
 ├── login_bilibili.py   # (可选) B站登录脚本，用于自动获取Cookie
 |
 ├── webhook_config.txt  # (需手动创建) 用于存放你的 Webhook URL
+├── filter_users.txt    # (可选) 筛选指定用户评论进行推送
 ├── bili_cookie.txt     # (自动或手动创建) 存储登录后的Cookie
 └── bili_monitor.db     # (自动生成) SQLite数据库文件
 ```
@@ -71,7 +72,19 @@ pip install requests pandas
     *   将您的 Webhook URL 完整地粘贴到该文件中并保存。**文件中只应包含 URL 本身**。
     *   如果此文件不存在或为空，Webhook 通知功能将自动禁用。
 
-2.  **准备 Bilibili Cookie**
+2.  **筛选指定用户 (可选)**
+    *   在项目文件夹中，创建或编辑 `filter_users.txt` 文件。
+    *   每行填写一个要筛选的 B站用户昵称（精确匹配）。
+    *   以 `#` 开头的行会被视为注释并忽略。
+    *   **如果该文件为空或不存在，则推送所有用户的评论**。
+    *   示例内容：
+        ```
+        # 筛选用户配置
+        张三
+        李四
+        ```
+
+3.  **准备 Bilibili Cookie**
     *   **方法一 (推荐)：自动获取**
         *   确保 `login_bilibili.py` 与主程序在同一目录。
         *   **首次使用时，请先删除旧的 `bili_cookie.txt` 文件 (如有)。**

@@ -1,6 +1,5 @@
 # filename: database.py
 import sqlite3
-import datetime
 
 DB_NAME = 'bilibili_monitor.db'
 
@@ -26,8 +25,18 @@ def init_db():
             FOREIGN KEY (oid) REFERENCES videos (oid) ON DELETE CASCADE
         )
         ''')
+        # 創建已推送評論表格
+        cursor.execute('''
+        CREATE TABLE IF NOT EXISTS pushed_comments (
+            rpid TEXT PRIMARY KEY,
+            oid TEXT NOT NULL,
+            pushed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (oid) REFERENCES videos (oid) ON DELETE CASCADE
+        )
+        ''')
         # 為 oid 創建索引以加速查詢
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_oid ON seen_comments (oid)')
+        cursor.execute('CREATE INDEX IF NOT EXISTS idx_pushed_oid ON pushed_comments (oid)')
         conn.commit()
 
 def get_monitored_videos():
@@ -69,5 +78,45 @@ def add_comment_to_db(rpid, oid):
     with sqlite3.connect(DB_NAME) as conn:
         cursor = conn.cursor()
         cursor.execute('INSERT OR IGNORE INTO seen_comments (rpid, oid) VALUES (?, ?)', (rpid, oid))
+        conn.commit()
+
+
+def add_comments_batch(rpid_list, oid):
+    """批量记录多条已见评论。"""
+    if not rpid_list:
+        return
+    with sqlite3.connect(DB_NAME) as conn:
+        cursor = conn.cursor()
+        cursor.executemany(
+            'INSERT OR IGNORE INTO seen_comments (rpid, oid) VALUES (?, ?)',
+            [(rpid, oid) for rpid in rpid_list]
+        )
+        conn.commit()
+
+
+def load_pushed_comments_for_video(oid):
+    """加载某视频已推送过的评论 ID 集合。"""
+    with sqlite3.connect(DB_NAME) as conn:
+        cursor = conn.cursor()
+        cursor.execute('SELECT rpid FROM pushed_comments WHERE oid = ?', (oid,))
+        return {row[0] for row in cursor.fetchall()}
+
+
+def add_pushed_comment(rpid, oid):
+    """记录一条评论已被推送。"""
+    with sqlite3.connect(DB_NAME) as conn:
+        cursor = conn.cursor()
+        cursor.execute('INSERT OR IGNORE INTO pushed_comments (rpid, oid) VALUES (?, ?)', (rpid, oid))
+        conn.commit()
+
+
+def add_pushed_comments_batch(rpid_list, oid):
+    """批量记录多条评论已被推送。"""
+    with sqlite3.connect(DB_NAME) as conn:
+        cursor = conn.cursor()
+        cursor.executemany(
+            'INSERT OR IGNORE INTO pushed_comments (rpid, oid) VALUES (?, ?)',
+            [(rpid, oid) for rpid in rpid_list]
+        )
         conn.commit()
 

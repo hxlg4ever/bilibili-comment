@@ -48,17 +48,39 @@ def filter_comments_by_users(comments, filter_users):
     return [c for c in comments if c['user'] in filter_users]
 
 
-def send_webhook_notification(video_title, new_comments, filter_by_user=True):
+def send_webhook_async(video_title, new_comments, oid=None):
     """
-    格式化新评论信息并将其发送到配置的 Webhook URL。
+    异步发送 Webhook 通知（供线程池调用）。
+    
+    参数:
+        video_title: 视频标题
+        new_comments: 新评论列表（已筛选）
+        oid: 视频ID，用于记录已推送评论
+    
+    返回:
+        成功时返回 (pushed_rpids, video_title) 元组，失败返回 None
+    """
+    result = _do_send_webhook(video_title, new_comments, oid)
+    if result:
+        return (result, video_title)
+    return None
+
+
+def send_webhook_notification(video_title, new_comments, oid=None, filter_by_user=True):
+    """
+    格式化新评论信息并将其发送到配置的 Webhook URL（同步版本）。
     
     参数:
         video_title: 视频标题
         new_comments: 新评论列表
+        oid: 视频ID，用于记录已推送评论
         filter_by_user: 是否按用户筛选，默认为 True
+    
+    返回:
+        成功推送的评论 rpid 列表，失败返回空列表
     """
     if not check_webhook_configured():
-        return
+        return []
 
     # 根据配置筛选用户评论
     if filter_by_user:
@@ -67,8 +89,24 @@ def send_webhook_notification(video_title, new_comments, filter_by_user=True):
             new_comments = filter_comments_by_users(new_comments, filter_users)
             if not new_comments:
                 print(f"  - [通知] 没有匹配筛选用户的评论，跳过推送。")
-                return
+                return []
             print(f"  - [通知] 筛选后有 {len(new_comments)} 条来自指定用户的评论。")
+
+    return _do_send_webhook(video_title, new_comments, oid)
+
+
+def _do_send_webhook(video_title, new_comments, oid=None):
+    """
+    实际执行 Webhook 发送的内部函数。
+    
+    返回:
+        成功推送的评论 rpid 列表，失败返回空列表
+    """
+    if not new_comments:
+        return []
+        
+    if not check_webhook_configured():
+        return []
 
     with open(WEBHOOK_CONFIG_FILE, 'r', encoding='utf-8') as f:
         webhook_url = f.read().strip()
@@ -137,8 +175,19 @@ def send_webhook_notification(video_title, new_comments, filter_by_user=True):
             timeout=10
         )
         response.raise_for_status()
-        print(f"  - [通知] Webhook 通知已成功发送。")
+        
+        # 推送成功，记录已推送的评论ID
+        pushed_rpids = [c['rpid'] for c in new_comments]
+        if oid and pushed_rpids:
+            import database as db
+            db.add_pushed_comments_batch(pushed_rpids, oid)
+        
+        print(f"  - [通知] Webhook 通知已成功发送，已记录 {len(pushed_rpids)} 条推送。")
+        return pushed_rpids
+        
     except requests.exceptions.RequestException as e:
         print(f"  - [错误] 发送 Webhook 通知失败: {e}")
+        return []
     except json.JSONEncodeError as e:
         print(f"  - [错误] JSON 编码失败: {e}")
+        return []

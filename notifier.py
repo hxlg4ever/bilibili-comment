@@ -111,11 +111,8 @@ def _do_send_webhook(video_title, new_comments, oid=None):
     with open(WEBHOOK_CONFIG_FILE, 'r', encoding='utf-8') as f:
         webhook_url = f.read().strip()
 
-    # 格式化通知内容 - 使用纯文本，避免特殊字符
-    message_lines = [
-        f"[{video_title}] 发现 {len(new_comments)} 条新评论!",
-        "--------------------------------------"
-    ]
+    # 格式化通知内容 - 评论内容放在最前面，方便手机端通知预览
+    message_lines = []
     for comment in new_comments:
         # 清理用户输入中的特殊字符
         user = comment['user'].replace('\n', ' ').replace('\r', ' ')
@@ -125,15 +122,15 @@ def _do_send_webhook(video_title, new_comments, oid=None):
         message = message.replace('"', "'").replace('\\', '/')
 
         comment_block = (
-            f"用户: {user}\n"
-            f"类型: {comment['type']}\n"
-            f"内容: {message}\n"
+            f"{message}\n"
+            f"用户: {user} | {comment['type']}\n"
+            f"视频: {video_title}\n"
             f"时间: {comment['time'].strftime('%Y-%m-%d %H:%M:%S')}"
         )
         message_lines.append(comment_block)
-        message_lines.append("--------------------------------------")
+        message_lines.append("======================================")
 
-    full_message = "\n".join(message_lines)
+    full_message = "\n".join(message_lines).rstrip("======================================\n").rstrip("\n")
 
     # 根据 URL 判断平台
     if "feishu.cn" in webhook_url or "larksuite.com" in webhook_url:

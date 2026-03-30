@@ -1,6 +1,5 @@
 # filename: main.py (已更新)
 import datetime
-import hashlib
 import json
 import platform  # 导入 platform 模块来判断操作系统
 import random  # 用于生成随机间隔
@@ -12,8 +11,6 @@ import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, Future
 
-import pandas as pd
-
 # 根据操作系统导入不同的模块
 if platform.system() == "Windows":
     import msvcrt
@@ -23,81 +20,75 @@ else:
 # 导入我们自己的模块
 import database as db
 import notifier
-import bvget  # <-- 新增：导入 bvget 模块
+import bvget  # <-- 导入 bvget 模块
+from cookie_pool import CookiePool, wbi_sign  # Cookie 轮换池 + WBI 签名
 
 
 # --- 核心功能函数 ---
 
-def get_header():
-    """从 'bili_cookie.txt' 读取 cookie 并构建请求头。"""
+def init_cookie_pool() -> CookiePool:
+    """
+    初始化 Cookie 池。
+    优先从 cookies/ 目录加载多个 Cookie，否则降级读取 bili_cookie.txt。
+    如果都没有，尝试调用 login_bilibili.py 自动登录后重试。
+    """
+    pool = CookiePool(cookies_dir='cookies', fallback_file='bili_cookie.txt')
+
+    if pool.size > 0:
+        return pool
+
+    # 没有任何 Cookie，尝试自动登录
+    print("提示：没有找到任何可用的 Cookie 文件。")
+    print("正在尝试调用 'login_bilibili.py' 进行自动登录...")
     try:
-        with open('bili_cookie.txt', 'r', encoding='utf-8') as f:
-            cookie = f.read().strip()
-        if not cookie:
-            raise FileNotFoundError("Cookie 文件为空。")
-    except FileNotFoundError:
-        print("提示：'bili_cookie.txt' 文件未找到或为空。")
-        print("正在尝试调用 'login_bilibili.py' 进行自动登录...")
-        try:
-            subprocess.run(
-                [sys.executable, 'login_bilibili.py'],
-                check=False,
-                encoding='utf-8'
-            )
-            print("登录脚本执行完毕，将重新读取 Cookie。")
-            with open('bili_cookie.txt', 'r', encoding='utf-8') as f:
-                cookie = f.read().strip()
-            if not cookie:
-                print("错误：登录后 'bili_cookie.txt' 仍然为空，请手动检查登录过程是否成功。")
-                sys.exit(1)
+        subprocess.run(
+            [sys.executable, 'login_bilibili.py'],
+            check=False,
+            encoding='utf-8'
+        )
+        print("登录脚本执行完毕，将重新加载 Cookie。")
 
-            # vvv 新增：登录成功后，自动获取该账号下的所有视频 vvv
-            print("\n" + "=" * 15)
-            print("检测到新登录，尝试自动获取您投稿的所有视频...")
+        pool = CookiePool(cookies_dir='cookies', fallback_file='bili_cookie.txt')
+        if pool.size == 0:
+            print("错误：登录后仍然没有可用的 Cookie，请手动检查。")
+            sys.exit(1)
 
-            # 为了调用 get_information, 我们需要一个临时的 header
-            temp_header_for_bv_fetch = {
-                "Cookie": cookie,
-                "User-Agent": 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
-                "Referer": "https://www.bilibili.com"
-            }
+        # 登录成功后，自动获取该账号下的所有视频
+        print("\n" + "=" * 15)
+        print("检测到新登录，尝试自动获取您投稿的所有视频...")
 
-            all_bvids = bvget.get_all_bvids_from_api()
-            if all_bvids:
-                print(f"成功获取到 {len(all_bvids)} 个视频，正在添加到监控数据库...")
-                added_count = 0
-                for bv_id in all_bvids:
-                    # 使用现有函数获取视频详细信息
-                    oid, title = get_information(bv_id, temp_header_for_bv_fetch)
-                    if oid and title:
-                        # 使用现有函数添加到数据库，它会自动处理重复项
-                        if db.add_video_to_db(oid, bv_id, title):
-                            added_count += 1
-                    time.sleep(0.5)  # 短暂延时，避免API请求过快
+        temp_header = pool.get_any_header()
 
-                if added_count > 0:
-                    print(f"✅ 成功添加 {added_count} 个新视频到数据库。")
-                else:
-                    print("ℹ️ 所有视频均已存在于数据库中，未添加新视频。")
+        all_bvids = bvget.get_all_bvids_from_api()
+        if all_bvids:
+            print(f"成功获取到 {len(all_bvids)} 个视频，正在添加到监控数据库...")
+            added_count = 0
+            for bv_id in all_bvids:
+                oid, title = get_information(bv_id, temp_header)
+                if oid and title:
+                    if db.add_video_to_db(oid, bv_id, title):
+                        added_count += 1
+                time.sleep(0.5)
+
+            if added_count > 0:
+                print(f"✅ 成功添加 {added_count} 个新视频到数据库。")
             else:
-                print("⚠️ 未能获取到视频列表，请稍后在菜单中手动添加。")
-            print("=" * 15 + "\n")
-            # ^^^ 新增 ^^^
+                print("ℹ️ 所有视频均已存在于数据库中，未添加新视频。")
+        else:
+            print("⚠️ 未能获取到视频列表，请稍后在菜单中手动添加。")
+        print("=" * 15 + "\n")
 
-        except FileNotFoundError:
-            print("\n错误：无法在当前目录下找到 'login_bilibili.py'。")
-            print("请确保登录脚本与主脚本在同一个文件夹中，或手动创建 'bili_cookie.txt' 文件。")
-            sys.exit(1)
-        except Exception as e:
-            print(f"\n错误：在尝试登录并读取 Cookie 时发生意外错误: {e}")
-            sys.exit(1)
+    except FileNotFoundError:
+        print("\n错误：无法在当前目录下找到 'login_bilibili.py'。")
+        print("请确保登录脚本与主脚本在同一个文件夹中，或手动创建 Cookie 文件。")
+        print("用法：将 Cookie 放入 cookies/ 目录下的 .txt 文件中（支持多个），")
+        print("      或者放入 bili_cookie.txt 中（单个）。")
+        sys.exit(1)
+    except Exception as e:
+        print(f"\n错误：在尝试登录并读取 Cookie 时发生意外错误: {e}")
+        sys.exit(1)
 
-    header = {
-        "Cookie": cookie,
-        "User-Agent": 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
-        "Referer": "https://www.bilibili.com"
-    }
-    return header
+    return pool
 
 
 def get_information(bv, header):
@@ -121,64 +112,70 @@ def get_information(bv, header):
     return None, None
 
 
-def md5(code):
-    """对输入字符串执行 MD5 哈希。"""
-    MD5 = hashlib.md5()
-    MD5.update(code.encode('utf-8'))
-    return MD5.hexdigest()
-
-
-def fetch_latest_comments(oid, header, max_pages=50, quick_mode=False):
+def _fetch_comments_pages(oid, pool, mode, max_pages, collect_top=False):
     """
-    抓取给定视频 oid 的主评论（分页获取）。
+    按指定 mode 抓取评论分页（使用 Cookie 池轮换请求）。
     
     参数:
         oid: 视频ID
-        header: 请求头
-        max_pages: 最大抓取页数（默认50页）
-        quick_mode: 快速模式，只抓前2页最新评论（用于常规轮询）
+        pool: CookiePool 实例
+        mode: 排序模式 (2=按时间, 3=按热度)
+        max_pages: 最大抓取页数
+        collect_top: 是否收集置顶评论（仅第一次调用时为True）
+    
+    返回:
+        (comments, top_comments, pages_fetched) 元组
     """
-    if not oid: return []
-    
-    # 快速模式下只抓前2页（约40条最新评论）
-    if quick_mode:
-        max_pages = 3
-    
-    all_comments = []
-    top_comments = []  # 置顶评论
-    mixin_key_salt = "ea1db124af3c7062474693fa704f4ff8"
+    comments = []
+    top_comments = []
     page = 1
+    mixin_key = pool.get_wbi_mixin_key()
     
     while page <= max_pages:
         params = {
-            'oid': oid, 
-            'type': 1, 
-            'mode': 3,  # 3=按热度排序（支持传统分页）
+            'oid': oid,
+            'type': 1,
+            'mode': mode,
             'plat': 1,
-            'pn': page,  # 页码
-            'ps': 20,    # 每页条数
-            'web_location': 1315875, 
-            'wts': int(time.time())
+            'pn': page,
+            'ps': 20,
+            'web_location': 1315875,
         }
         
-        query_for_w_rid = urllib.parse.urlencode(sorted(params.items()))
-        w_rid = md5(query_for_w_rid + mixin_key_salt)
-        params['w_rid'] = w_rid
-        url = f"https://api.bilibili.com/x/v2/reply/wbi/main?{urllib.parse.urlencode(params)}"
+        signed_params = wbi_sign(params, mixin_key)
+        url = f"https://api.bilibili.com/x/v2/reply/wbi/main?{urllib.parse.urlencode(signed_params)}"
         
         try:
+            header = pool.get_header()  # 自动轮换 Cookie
             response = requests.get(url, headers=header, timeout=10)
             response.raise_for_status()
             comment_data = response.json()
             
-            if comment_data.get('code') != 0:
-                print(f"  - [警告] 获取评论API响应异常: {comment_data.get('message', '未知错误')}")
-                break
-                
+            code = comment_data.get('code', 0)
+            if code != 0:
+                # 限流检测：-412 或其他常见限流码
+                if code in (-412, -509, -799):
+                    pool.report_limited()
+                    if pool.size > 1:
+                        print(f"  - [重试] 切换Cookie重试 mode={mode} 第{page}页...")
+                        header = pool.get_header(skip_global_wait=True)
+                        response = requests.get(url, headers=header, timeout=10)
+                        response.raise_for_status()
+                        comment_data = response.json()
+                        if comment_data.get('code') != 0:
+                            print(f"  - [警告] 重试仍失败: {comment_data.get('message', '未知错误')}")
+                            break
+                    else:
+                        print(f"  - [警告] 被限流且只有1个Cookie，等待后重试...")
+                        break
+                else:
+                    print(f"  - [警告] mode={mode} 第{page}页API响应异常: {comment_data.get('message', '未知错误')}")
+                    break
+            
             data = comment_data.get('data', {})
             
-            # 第一页时获取置顶评论
-            if page == 1:
+            # 收集置顶评论（仅在第一页且 collect_top=True 时）
+            if page == 1 and collect_top:
                 top_replies = data.get('top_replies') or []
                 if top_replies:
                     top_comments.extend(top_replies)
@@ -187,39 +184,78 @@ def fetch_latest_comments(oid, header, max_pages=50, quick_mode=False):
             replies = data.get('replies', []) or []
             
             if not replies:
-                break  # 没有更多评论了
-                
-            all_comments.extend(replies)
+                break
+            
+            comments.extend(replies)
             
             # 检查是否还有更多评论
             cursor = data.get('cursor', {})
             total_count = cursor.get('all_count', 0)
-            if len(all_comments) >= total_count or cursor.get('is_end', False):
-                break  # 已获取全部
-                
+            if len(comments) >= total_count or cursor.get('is_end', False):
+                break
+            
             page += 1
-            time.sleep(random.uniform(0.5, 1.5))  # 随机延时，避免请求过快
+            time.sleep(random.uniform(0.3, 0.8))
             
         except (requests.exceptions.RequestException, json.JSONDecodeError) as e:
-            print(f"抓取 oid={oid} 的主评论时出错（第{page}页）：{e}")
+            print(f"抓取 oid={oid} mode={mode} 评论时出错（第{page}页）：{e}")
             break
     
-    # 合并置顶评论和普通评论（置顶在前）
-    final_comments = top_comments + all_comments
-    
-    if page > 1:
-        print(f"  - [信息] 共抓取 {page} 页，{len(final_comments)} 条评论（含置顶）")
-    
-    return final_comments
+    return comments, top_comments, page
 
 
-def fetch_all_sub_replies(oid, root_rpid, header):
-    """获取指定根评论 (root_rpid) 下的所有分页回复（子评论）。"""
+def fetch_latest_comments(oid, pool, max_pages=50, quick_mode=False):
+    """
+    抓取给定视频 oid 的主评论（分页获取，使用 Cookie 池轮换）。
+    
+    参数:
+        oid: 视频ID
+        pool: CookiePool 实例
+        max_pages: 最大抓取页数（默认50页）
+        quick_mode: 快速模式，抓取 mode=3(3页) + mode=2(3页) 的评论
+    """
+    if not oid: return []
+    
+    if quick_mode:
+        # 快速模式：mode=3 抓3页（热度排序） + mode=2 抓3页（时间排序）
+        comments_mode3, top_comments, pages3 = _fetch_comments_pages(
+            oid, pool, mode=3, max_pages=3, collect_top=True
+        )
+        
+        time.sleep(random.uniform(0.3, 0.6))  # 两种模式之间间隔
+        
+        comments_mode2, _, pages2 = _fetch_comments_pages(
+            oid, pool, mode=2, max_pages=3, collect_top=False
+        )
+        
+        all_comments = comments_mode3 + comments_mode2
+        final_comments = top_comments + all_comments
+
+        print(f"  - [信息] 快速模式: mode=3({pages3}页) + mode=2({pages2}页)，共 {len(final_comments)} 条评论（含置顶）")
+        
+        return final_comments
+    else:
+        # 全量模式：mode=3 抓取所有页
+        all_comments, top_comments, pages = _fetch_comments_pages(
+            oid, pool, mode=3, max_pages=max_pages, collect_top=True
+        )
+        
+        final_comments = top_comments + all_comments
+        
+        if pages > 1:
+            print(f"  - [信息] 全量模式: 共抓取 {pages} 页，{len(final_comments)} 条评论（含置顶）")
+        
+        return final_comments
+
+
+def fetch_all_sub_replies(oid, root_rpid, pool):
+    """获取指定根评论 (root_rpid) 下的所有分页回复（子评论），使用 Cookie 池轮换。"""
     all_replies = []
     page_number = 1
     while True:
         url = f"https://api.bilibili.com/x/v2/reply/reply?oid={oid}&type=1&root={root_rpid}&pn={page_number}&ps=20"
         try:
+            header = pool.get_header()  # 自动轮换 Cookie
             response = requests.get(url, headers=header, timeout=5)
             response.raise_for_status()
             data = response.json()
@@ -228,7 +264,24 @@ def fetch_all_sub_replies(oid, root_rpid, header):
                 if not replies: break
                 all_replies.extend(replies)
                 page_number += 1
-                time.sleep(1)
+                time.sleep(random.uniform(0.5, 1.0))
+            elif data.get('code') in (-412, -509, -799):
+                pool.report_limited()
+                if pool.size > 1:
+                    print(f"  - [重试] 子评论切换Cookie重试...")
+                    header = pool.get_header(skip_global_wait=True)
+                    response = requests.get(url, headers=header, timeout=5)
+                    response.raise_for_status()
+                    data = response.json()
+                    if data.get('code') == 0 and data.get('data'):
+                        replies = data['data'].get('replies', [])
+                        if replies:
+                            all_replies.extend(replies)
+                            page_number += 1
+                            continue
+                    break
+                else:
+                    break
             else:
                 print(f"  - [警告] 获取子评论时响应异常: {data.get('message', '未知错误')}")
                 break
@@ -240,9 +293,9 @@ def fetch_all_sub_replies(oid, root_rpid, header):
 
 # --- 启动菜单与主逻辑 ---
 
-def display_main_menu():
+def display_main_menu(pool):
     """显示主菜单并处理用户交互，返回用户选择要监控的视频列表。"""
-    header = get_header()
+    header = pool.get_any_header()
     selected_videos = {}
 
     while True:
@@ -330,6 +383,7 @@ def process_comment(reply, parent_user_name=None):
     """
     处理单条评论，返回格式化信息。
     不再在此处写数据库，由调用方批量处理。
+    支持图片评论：提取 pictures 字段中的图片URL。
     """
     rpid = reply['rpid_str']
 
@@ -345,11 +399,22 @@ def process_comment(reply, parent_user_name=None):
     else:
         comment_type = "主评论"
 
+    # 处理评论内容，包含图片
+    message = reply['content']['message']
+    content = reply.get('content', {})
+    pictures = content.get('pictures', [])
+    if pictures:
+        pic_urls = [pic.get('img_src', '') for pic in pictures if pic.get('img_src')]
+        if pic_urls:
+            pic_text = '\n'.join([f"[图片] {url}" for url in pic_urls])
+            message = f"{message}\n{pic_text}" if message else pic_text
+
     return {
         "rpid": rpid,
         "user": reply['member']['uname'],
-        "message": reply['content']['message'],
-        "time": pd.to_datetime(reply["ctime"], unit='s', utc=True).tz_convert('Asia/Shanghai'),
+        "message": message,
+        "time": datetime.datetime.fromtimestamp(reply["ctime"], tz=datetime.timezone.utc).astimezone(
+            datetime.timezone(datetime.timedelta(hours=8))),
         "type": comment_type
     }
 
@@ -393,8 +458,8 @@ def wait_with_manual_trigger(interval_seconds):
         time.sleep(0.1)  # 短暂休眠，避免 CPU 占用过高
 
 
-def start_monitoring(targets_to_monitor, header, interval, webhook_enabled):
-    """监控选定视频的新评论，包含获取所有子评论的功能。"""
+def start_monitoring(targets_to_monitor, pool, interval, webhook_enabled):
+    """监控选定视频的新评论，包含获取所有子评论的功能（使用 Cookie 池轮换）。"""
     video_targets = {}
 
     print("\n" + "=" * 20 + " 初始化监控数据 " + "=" * 20)
@@ -465,13 +530,14 @@ def start_monitoring(targets_to_monitor, header, interval, webhook_enabled):
                 pushed_ids = data['pushed_ids']
                 print(f"  -> 正在检查【{title}】...")
 
-                # 首次运行全量抓取，后续快速模式只抓前2页
-                latest_comments = fetch_latest_comments(oid, header, quick_mode=not is_first_run)
+                # 首次运行全量抓取，后续快速模式
+                latest_comments = fetch_latest_comments(oid, pool, quick_mode=not is_first_run)
                 
-                # 处理评论：去重 + 用户筛选（如配置）
+                # 处理评论：去重 + 抓取子评论 + 用户筛选（如配置）
                 seen_in_batch = set()
                 filtered_comments = []
                 skipped_count = 0
+                sub_comment_count = 0
                 
                 for comment in latest_comments:
                     rpid = comment['rpid_str']
@@ -479,16 +545,38 @@ def start_monitoring(targets_to_monitor, header, interval, webhook_enabled):
                         continue  # 跳过重复
                     seen_in_batch.add(rpid)
                     
-                    # 优先判断用户筛选，不符合直接丢弃
-                    user_name = comment['member']['uname']
-                    if filter_users and user_name not in filter_users:
-                        skipped_count += 1
-                        continue  # 不符合筛选条件，不记录不推送
+                    root_user_name = comment['member']['uname']
                     
-                    filtered_comments.append(process_comment(comment))
+                    # 处理主评论的用户筛选
+                    if filter_users and root_user_name not in filter_users:
+                        skipped_count += 1
+                    else:
+                        filtered_comments.append(process_comment(comment))
+                    
+                    # 快速模式下抓取该主评论的所有子评论（无论主评论是否符合筛选）
+                    rcount = comment.get('rcount', 0)
+                    if rcount > 0 and not is_first_run:
+                        sub_replies = fetch_all_sub_replies(oid, rpid, pool)
+                        for sub_reply in sub_replies:
+                            sub_rpid = sub_reply['rpid_str']
+                            if sub_rpid in seen_in_batch:
+                                continue
+                            seen_in_batch.add(sub_rpid)
+                            
+                            sub_user_name = sub_reply['member']['uname']
+                            if filter_users and sub_user_name not in filter_users:
+                                skipped_count += 1
+                                continue
+                            
+                            filtered_comments.append(
+                                process_comment(sub_reply, parent_user_name=root_user_name)
+                            )
+                            sub_comment_count += 1
                 
                 if skipped_count > 0:
                     print(f"  - 跳过 {skipped_count} 条不符合筛选的评论")
+                if sub_comment_count > 0:
+                    print(f"  - 匹配到 {sub_comment_count} 条符合筛选的子评论")
                 
                 if not filtered_comments:
                     print(f"  - 无匹配用户的评论")
@@ -561,29 +649,31 @@ def start_monitoring(targets_to_monitor, header, interval, webhook_enabled):
 if __name__ == "__main__":
     try:
         import requests
-        import pandas
     except ImportError as e:
         print(f"缺少必要的库: {e.name}。请使用 'pip install {e.name}' 来安装它。")
         sys.exit(1)
 
     db.init_db()
-    targets = display_main_menu()
+    pool = init_cookie_pool()
+    targets = display_main_menu(pool)
 
     if targets:
-        # 获取监控间隔
-        interval_minutes = 6
+        # 设置请求间隔
+        cookie_count = pool.size
+        default_interval = 4
+        print(f"\n当前 Cookie 池: {cookie_count} 个账号")
         try:
-            user_input = input(f"\n请输入检查间隔（秒，直接按 Enter 使用默认值 {interval_minutes} 秒）: ").strip()
+            user_input = input(f"请输入请求间隔（秒，直接按 Enter 使用默认值 {default_interval}）: ").strip()
             if user_input:
-                interval_minutes = float(user_input)
+                default_interval = max(1, float(user_input))
         except ValueError:
-            print(f"输入无效，将使用默认值 {interval_minutes} 秒。")
+            print(f"输入无效，使用默认值 {default_interval}s")
+        pool.min_interval = float(default_interval)
+        interval_seconds = int(default_interval)
+        print(f"✅ 请求间隔: {pool.min_interval}s，Cookie轮换: {cookie_count}个")
 
-        interval_seconds = int(interval_minutes)
-
-        # vvv 新增：Webhook 开关逻辑 vvv
+        # vvv Webhook 开关逻辑 vvv
         webhook_enabled = False
-        # 检查配置文件是否存在且有效
         if notifier.check_webhook_configured():
             while True:
                 enable_choice = input("\n检测到 Webhook 配置文件，是否启用通知功能? (y/n): ").strip().lower()
@@ -600,9 +690,7 @@ if __name__ == "__main__":
         else:
             print("\n提示：未找到有效的 'webhook_config.txt' 文件，Webhook 通知功能将保持禁用。")
             print("如需启用，请创建该文件并在其中填入您的 Webhook URL。")
-        # ^^^ 新增 ^^^
 
-        header = get_header()
-        # 修改：传入 webhook_enabled 参数
-        start_monitoring(targets, header, interval_seconds, webhook_enabled)
+        # 使用 Cookie 池进行监控
+        start_monitoring(targets, pool, interval_seconds, webhook_enabled)
 

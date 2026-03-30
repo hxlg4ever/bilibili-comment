@@ -1,7 +1,8 @@
-import requests
-import qrcode
-import time
 import sys
+import time
+
+import qrcode
+import requests
 
 # --- Bilibili API URLs ---
 # 1. 获取二维码URL和密钥的API
@@ -137,6 +138,45 @@ def save_cookie_from_session(session, filename="bili_cookie.txt"):
         return False
 
 
+def save_cookie_to_pool(session, cookies_dir="cookies"):
+    """
+    将 Cookie 自动保存到 cookies/ 目录下，文件名自动编号。
+    如 cookie_1.txt, cookie_2.txt ...
+    """
+    if not session:
+        return False
+
+    import os
+    import glob
+
+    os.makedirs(cookies_dir, exist_ok=True)
+
+    cookie_dict = session.cookies.get_dict()
+    cookie_str = '; '.join([f"{k}={v}" for k, v in cookie_dict.items()])
+
+    # 找到当前最大编号
+    existing = glob.glob(os.path.join(cookies_dir, 'cookie_*.txt'))
+    max_num = 0
+    for path in existing:
+        base = os.path.basename(path)
+        try:
+            num = int(base.replace('cookie_', '').replace('.txt', ''))
+            max_num = max(max_num, num)
+        except ValueError:
+            pass
+
+    new_file = os.path.join(cookies_dir, f'cookie_{max_num + 1}.txt')
+
+    try:
+        with open(new_file, 'w', encoding='utf-8') as f:
+            f.write(cookie_str)
+        print(f"Cookie已保存到Cookie池: {new_file}")
+        return True
+    except IOError as e:
+        print(f"错误：无法写入Cookie文件。 {e}")
+        return False
+
+
 if __name__ == "__main__":
     print("=" * 50)
     print(" Bilibili 扫码登录程序")
@@ -151,7 +191,9 @@ if __name__ == "__main__":
 
         # 步骤3: 如果登录成功，保存cookie
         if login_session:
+            # 同时保存到 bili_cookie.txt（兼容旧逻辑）和 cookies/ 池目录
             save_cookie_from_session(login_session)
+            save_cookie_to_pool(login_session)
         else:
             print("\n登录过程失败或被取消。")
 

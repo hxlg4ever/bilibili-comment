@@ -10,6 +10,7 @@ Cookie 轮换池 + 动态 WBI 签名密钥管理。
 import glob
 import hashlib
 import os
+import random
 import threading
 import time
 import urllib.parse
@@ -28,7 +29,13 @@ _MIXIN_KEY_ENC_TAB = [
 # 静态盐值作为最终兜底（动态获取失败时使用）
 _FALLBACK_SALT = "ea1db124af3c7062474693fa704f4ff8"
 
-_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36'
+_UA_LIST = [
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36',
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:126.0) Gecko/20100101 Firefox/126.0',
+]
 
 
 def _get_mixin_key(orig: str) -> str:
@@ -56,19 +63,20 @@ class CookiePool:
       2. 若 cookies/ 为空或不存在，降级读取 bili_cookie.txt
 
     轮换策略：
-      每次调用 get_header() 返回冷却时间最长的 Cookie 对应 header。
-      如果所有 Cookie 的冷却时间都不够 min_interval，则等待至可用。
+      统一调度所有请求，按 min_interval / Cookie 数量的节奏平滑放行。
+      每个 Cookie 仍保持独立的 min_interval 冷却。
     """
 
     def __init__(self, cookies_dir='cookies', fallback_file='bili_cookie.txt',
-                 min_interval=4.0):
+                 min_interval=6.0):
         self._cookies: list[str] = []
-        self._last_use: dict[int, float] = {}   # index -> timestamp
+        self._last_use: dict[int, float] = {}   # index -> 上次使用时间戳
         self._penalty: dict[int, float] = {}    # index -> 惩罚解除时间戳
-        self._last_request: float = 0            # 全局上次请求时间戳
-        self._last_cookie_idx: int = -1          # 上次使用的Cookie索引
+        self._last_cookie_idx: int = -1           # 上次使用的Cookie索引
+        self._next_request_time: float = 0.0      # 全局下一个请求时间槽
+        self._smooth_jitter_max = 0.2             # 平滑节奏随机抖动上限
         self._lock = threading.Lock()
-        self.min_interval = min_interval          # 两次请求之间的实际间隔
+        self.min_interval = min_interval          # 每个 Cookie 自身的冷却时间
         self._rate_limit_penalty = 30.0           # 被限流的Cookie额外冷却时间30s
 
         # WBI 缓存
@@ -107,8 +115,9 @@ class CookiePool:
             print("[CookiePool] 警告：没有找到任何可用的 Cookie 文件！")
 
         self._cookies = loaded
+        smooth_interval = self.min_interval / max(len(self._cookies), 1)
         print(f"[CookiePool] 共加载 {len(self._cookies)} 个 Cookie，"
-              f"理论最短请求间隔 ≈ {self.min_interval / max(len(self._cookies), 1):.1f}s")
+              f"平滑请求间隔 ≈ {smooth_interval:.1f}~{smooth_interval + self._smooth_jitter_max:.1f}s")
 
     @staticmethod
     def _read_cookie_file(path: str) -> str | None:
@@ -127,74 +136,59 @@ class CookiePool:
         """池中 Cookie 数量。"""
         return len(self._cookies)
 
-    def get_header(self, skip_global_wait=False) -> dict:
+    def get_header(self, skip_wait=False) -> dict:
         """
         获取一个可用的请求 header（自动轮换 Cookie）。
 
-        两次调用之间至少间隔 min_interval 秒，不足则阻塞等待。
-        Cookie 轮换策略：优先选择空闲时间最长且未被惩罚的 Cookie。
-        skip_global_wait: 为 True 时跳过全局等待（用于限流后立即换Cookie重试）。
+        每个 Cookie 独立计时：同一 Cookie 两次请求之间至少间隔 min_interval 秒。
+        如果有多个 Cookie，全局请求按 min_interval / cookie_count 平滑排队。
+        skip_wait: 为 True 时跳过等待（用于限流后立即换Cookie重试）。
         """
         with self._lock:
             if not self._cookies:
                 raise RuntimeError("Cookie 池为空，无法发起请求。")
 
             now = time.time()
+            base_interval = self.min_interval / max(len(self._cookies), 1)
+            request_at = now if skip_wait else max(now, self._next_request_time)
 
-            # 全局请求间隔控制
-            if not skip_global_wait:
-                elapsed = now - self._last_request
-                if elapsed < self.min_interval:
-                    wait = self.min_interval - elapsed
-                    self._lock.release()
-                    time.sleep(wait)
-                    self._lock.acquire()
+            best_idx = 0
+            best_request_at = float('inf')
+            cookie_count = len(self._cookies)
 
-            now = time.time()
-
-            # 找空闲时间最长且未被惩罚的 Cookie
-            best_idx = -1
-            best_idle = -1.0
-            for i in range(len(self._cookies)):
-                # 跳过正在惩罚中的 Cookie
-                if now < self._penalty.get(i, 0):
-                    continue
-                idle = now - self._last_use.get(i, 0)
-                if idle > best_idle:
-                    best_idle = idle
+            # 从上次使用的下一个 Cookie 开始找，避免并发时某条扫描线长期抢同一个账号。
+            for offset in range(cookie_count):
+                i = (self._last_cookie_idx + 1 + offset) % cookie_count
+                last_use = self._last_use.get(i, 0)
+                cookie_ready_at = max(last_use + self.min_interval, self._penalty.get(i, 0))
+                candidate_at = max(request_at, cookie_ready_at)
+                if candidate_at < best_request_at:
+                    best_request_at = candidate_at
                     best_idx = i
 
-            # 如果所有都在惩罚中，挑惩罚最早结束的
-            if best_idx == -1:
-                earliest_idx = 0
-                earliest_end = float('inf')
-                for i in range(len(self._cookies)):
-                    penalty_end = self._penalty.get(i, 0)
-                    if penalty_end < earliest_end:
-                        earliest_end = penalty_end
-                        earliest_idx = i
-                wait = max(0, earliest_end - now)
-                if wait > 0:
-                    print(f"  - [CookiePool] 所有Cookie均在冷却中，等待 {wait:.0f}s...")
-                    self._lock.release()
-                    time.sleep(wait)
-                    self._lock.acquire()
-                best_idx = earliest_idx
-
-            self._last_use[best_idx] = time.time()
-            self._last_request = time.time()
+            # 预订请求时间槽和 Cookie，防止其他线程醒来后抢同一个冷却窗口。
+            self._last_use[best_idx] = best_request_at
             self._last_cookie_idx = best_idx
+            if not skip_wait:
+                jitter = random.uniform(0, self._smooth_jitter_max)
+                self._next_request_time = best_request_at + base_interval + jitter
 
-            return {
-                "Cookie": self._cookies[best_idx],
-                "User-Agent": _UA,
-                "Referer": "https://www.bilibili.com"
-            }
+            wait = best_request_at - now
+            cookie = self._cookies[best_idx]
+
+        if wait > 0:
+            time.sleep(wait)
+
+        return {
+            "Cookie": cookie,
+            "User-Agent": random.choice(_UA_LIST),
+            "Referer": "https://www.bilibili.com"
+        }
 
     def report_limited(self):
         """
         报告上次使用的 Cookie 被限流，对其施加额外冷却惩罚。
-        秒后再调用 get_header(skip_global_wait=True) 可立即获取其他Cookie。
+        秒后再调用 get_header(skip_wait=True) 可立即获取其他Cookie。
         """
         with self._lock:
             idx = self._last_cookie_idx
@@ -213,7 +207,7 @@ class CookiePool:
             raise RuntimeError("Cookie 池为空。")
         return {
             "Cookie": self._cookies[0],
-            "User-Agent": _UA,
+            "User-Agent": random.choice(_UA_LIST),
             "Referer": "https://www.bilibili.com"
         }
 

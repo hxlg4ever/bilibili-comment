@@ -7,6 +7,8 @@ def init_db():
     """初始化數據庫，創建所需的表格（如果它們不存在的話）。"""
     with sqlite3.connect(DB_NAME) as conn:
         cursor = conn.cursor()
+        # 启用 WAL 模式，支持并发读写（滑动窗口模式需要）
+        cursor.execute('PRAGMA journal_mode=WAL')
         # 創建影片表格
         cursor.execute('''
         CREATE TABLE IF NOT EXISTS videos (

@@ -1,4 +1,5 @@
 # filename: notifier.py
+import datetime
 import json
 import os
 
@@ -6,6 +7,7 @@ import requests
 
 WEBHOOK_CONFIG_FILE = 'webhook_config.txt'
 FILTER_USERS_FILE = 'filter_users.txt'
+WEBHOOK_DUPLICATE_SENDS = 1
 
 
 def check_webhook_configured():
@@ -121,11 +123,14 @@ def _do_send_webhook(video_title, new_comments, oid=None):
         user = user.replace('"', "'").replace('\\', '/')
         message = message.replace('"', "'").replace('\\', '/')
 
+        now_str = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         comment_block = (
             f"{message}\n"
             f"用户: {user} | {comment['type']}\n"
             f"视频: {video_title}\n"
-            f"时间: {comment['time'].strftime('%Y-%m-%d %H:%M:%S')}"
+            f"评论时间: {comment['time'].strftime('%Y-%m-%d %H:%M:%S')}\n"
+            f"推送时间: {now_str}\n"
+            f"固定提示：111（打板，回封），222（低吸），333（S了）"
         )
         message_lines.append(comment_block)
         message_lines.append("======================================")
@@ -156,30 +161,29 @@ def _do_send_webhook(video_title, new_comments, oid=None):
             }
         }
 
-    # 发送POST请求
+    # 固定发送两次，降低偶发丢消息的概率
     try:
-        # 手动序列化确保编码正确
         json_data = json.dumps(payload, ensure_ascii=False)
-
         headers = {
             'Content-Type': 'application/json; charset=utf-8'
         }
-
-        response = requests.post(
-            webhook_url,
-            data=json_data.encode('utf-8'),
-            headers=headers,
-            timeout=10
-        )
-        response.raise_for_status()
+        for attempt in range(1, WEBHOOK_DUPLICATE_SENDS + 1):
+            response = requests.post(
+                webhook_url,
+                data=json_data.encode('utf-8'),
+                headers=headers,
+                timeout=10
+            )
+            response.raise_for_status()
+            print(f"  - [通知] Webhook 第 {attempt}/{WEBHOOK_DUPLICATE_SENDS} 次发送成功。")
         
-        # 推送成功，记录已推送的评论ID
+        # 两次都成功后，记录已推送的评论ID
         pushed_rpids = [c['rpid'] for c in new_comments]
         if oid and pushed_rpids:
             import database as db
             db.add_pushed_comments_batch(pushed_rpids, oid)
         
-        print(f"  - [通知] Webhook 通知已成功发送，已记录 {len(pushed_rpids)} 条推送。")
+        print(f"  - [通知] Webhook 通知已连续发送 {WEBHOOK_DUPLICATE_SENDS} 次，已记录 {len(pushed_rpids)} 条推送。")
         return pushed_rpids
         
     except requests.exceptions.RequestException as e:

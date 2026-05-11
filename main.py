@@ -158,7 +158,7 @@ def _fetch_comments_pages(oid, pool, mode, max_pages, collect_top=False):
                     pool.report_limited()
                     if pool.size > 1:
                         print(f"  - [重试] 切换Cookie重试 mode={mode} 第{page}页...")
-                        header = pool.get_header(skip_global_wait=True)
+                        header = pool.get_header(skip_wait=True)
                         response = requests.get(url, headers=header, timeout=10)
                         response.raise_for_status()
                         comment_data = response.json()
@@ -195,7 +195,6 @@ def _fetch_comments_pages(oid, pool, mode, max_pages, collect_top=False):
                 break
             
             page += 1
-            time.sleep(random.uniform(0.3, 0.8))
             
         except (requests.exceptions.RequestException, json.JSONDecodeError) as e:
             print(f"抓取 oid={oid} mode={mode} 评论时出错（第{page}页）：{e}")
@@ -221,8 +220,6 @@ def fetch_latest_comments(oid, pool, max_pages=50, quick_mode=False):
         comments_mode3, top_comments, pages3 = _fetch_comments_pages(
             oid, pool, mode=3, max_pages=3, collect_top=True
         )
-        
-        time.sleep(random.uniform(0.3, 0.6))  # 两种模式之间间隔
         
         comments_mode2, _, pages2 = _fetch_comments_pages(
             oid, pool, mode=2, max_pages=3, collect_top=False
@@ -264,12 +261,11 @@ def fetch_all_sub_replies(oid, root_rpid, pool):
                 if not replies: break
                 all_replies.extend(replies)
                 page_number += 1
-                time.sleep(random.uniform(0.5, 1.0))
             elif data.get('code') in (-412, -509, -799):
                 pool.report_limited()
                 if pool.size > 1:
                     print(f"  - [重试] 子评论切换Cookie重试...")
-                    header = pool.get_header(skip_global_wait=True)
+                    header = pool.get_header(skip_wait=True)
                     response = requests.get(url, headers=header, timeout=5)
                     response.raise_for_status()
                     data = response.json()
@@ -646,6 +642,358 @@ def start_monitoring(targets_to_monitor, pool, interval, webhook_enabled):
             time.sleep(60)
 
 
+def start_monitoring_sliding(targets_to_monitor, pool, interval, webhook_enabled):
+    """
+    滑动窗口模式：每 interval 秒启动一轮新检查，不等待上一轮完成。
+    多轮可并行运行，共享 Cookie 池和去重状态。
+    """
+    video_targets = {}
+    state_lock = threading.Lock()  # 保护 seen_ids / pushed_ids 的并发访问
+
+    print("\n" + "=" * 20 + " 初始化监控数据 " + "=" * 20)
+    for oid, data in targets_to_monitor:
+        print(f"正在为【{data['title']}】加载历史记录...")
+        video_targets[oid] = {
+            "title": data['title'],
+            "seen_ids": db.load_seen_comments_for_video(oid),
+            "pushed_ids": db.load_pushed_comments_for_video(oid),
+        }
+        print(f"-> 已记录 {len(video_targets[oid]['seen_ids'])} 条，已推送 {len(video_targets[oid]['pushed_ids'])} 条。")
+
+    print(f"\n✅ 准备就绪！滑动窗口模式，监控 {len(video_targets)} 个视频。")
+    print("=" * 55)
+
+    # 预加载筛选用户配置
+    filter_users = notifier.get_filter_users()
+    if filter_users:
+        print(f"已配置用户筛选: {filter_users}")
+    else:
+        print("未配置用户筛选，将处理所有评论")
+
+    # Webhook 线程池
+    webhook_executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="webhook")
+
+    # 并发轮次管理
+    round_counter = [0]
+    active_rounds = [0]
+    active_lock = threading.Lock()
+
+    def run_single_round(is_first=False):
+        """执行一轮监控检查（可在线程中并行运行）。"""
+        with active_lock:
+            round_counter[0] += 1
+            rn = round_counter[0]
+            active_rounds[0] += 1
+            active = active_rounds[0]
+
+        tag = f"R{rn}"
+        now_str = datetime.datetime.now().strftime('%H:%M:%S')
+
+        if is_first:
+            print(f"\n[{now_str}] [{tag}] 首次运行，全量同步...")
+        else:
+            print(f"\n[{now_str}] [{tag}] 开始检查（并行: {active}）")
+
+        try:
+            for oid, data in video_targets.items():
+                title = data['title']
+                print(f"  [{tag}] 检查【{title}】...")
+
+                latest_comments = fetch_latest_comments(oid, pool, quick_mode=not is_first)
+
+                # 处理评论
+                seen_in_batch = set()
+                filtered_comments = []
+                skipped_count = 0
+                sub_comment_count = 0
+
+                for comment in latest_comments:
+                    rpid = comment['rpid_str']
+                    if rpid in seen_in_batch:
+                        continue
+                    seen_in_batch.add(rpid)
+
+                    root_user_name = comment['member']['uname']
+
+                    if filter_users and root_user_name not in filter_users:
+                        skipped_count += 1
+                    else:
+                        filtered_comments.append(process_comment(comment))
+
+                    # 非首次运行时抓取子评论
+                    rcount = comment.get('rcount', 0)
+                    if rcount > 0 and not is_first:
+                        sub_replies = fetch_all_sub_replies(oid, rpid, pool)
+                        for sub_reply in sub_replies:
+                            sub_rpid = sub_reply['rpid_str']
+                            if sub_rpid in seen_in_batch:
+                                continue
+                            seen_in_batch.add(sub_rpid)
+
+                            sub_user_name = sub_reply['member']['uname']
+                            if filter_users and sub_user_name not in filter_users:
+                                skipped_count += 1
+                                continue
+
+                            filtered_comments.append(
+                                process_comment(sub_reply, parent_user_name=root_user_name)
+                            )
+                            sub_comment_count += 1
+
+                if skipped_count > 0:
+                    print(f"  [{tag}] 跳过 {skipped_count} 条不符合筛选")
+                if sub_comment_count > 0:
+                    print(f"  [{tag}] 匹配 {sub_comment_count} 条子评论")
+
+                if not filtered_comments:
+                    print(f"  [{tag}] 无匹配评论")
+                    continue
+
+                # >>> 线程安全区：更新共享状态 <<<
+                with state_lock:
+                    seen_ids = data['seen_ids']
+                    pushed_ids = data['pushed_ids']
+
+                    new_rpids = [c['rpid'] for c in filtered_comments if c['rpid'] not in seen_ids]
+                    if new_rpids:
+                        db.add_comments_batch(new_rpids, oid)
+                        seen_ids.update(new_rpids)
+
+                    unpushed = [c for c in filtered_comments if c['rpid'] not in pushed_ids]
+                    if unpushed:
+                        # 乐观锁定，防止其他轮次重复推送
+                        pending_rpids = [c['rpid'] for c in unpushed]
+                        pushed_ids.update(pending_rpids)
+
+                if unpushed:
+                    sorted_comments = sorted(unpushed, key=lambda x: x['time'])
+                    print(f"  [{tag}] 有 {len(sorted_comments)} 条待推送")
+                    for c in sorted_comments[:3]:
+                        print(f"    [{c['user']}]: {c['message'][:30]}...")
+
+                    if webhook_enabled:
+                        webhook_executor.submit(
+                            notifier.send_webhook_async, title, sorted_comments, oid
+                        )
+                        print(f"  [{tag}] 已提交推送任务")
+                else:
+                    print(f"  [{tag}] 已全部推送过")
+
+        except Exception as e:
+            print(f"  [{tag}] 本轮出错 ({type(e).__name__}): {e}")
+        finally:
+            with active_lock:
+                active_rounds[0] -= 1
+            elapsed = datetime.datetime.now().strftime('%H:%M:%S')
+            print(f"  [{tag}] 结束 ({elapsed})")
+
+    # ===== 启动流程 =====
+
+    # 1. 首次全量同步（阻塞完成，不并行）
+    run_single_round(is_first=True)
+    print("\n✅ 初始化完成！进入滑动窗口模式...")
+
+    # 2. 滑动窗口：每 interval 秒尝试启动新一轮（忙则跳过）
+    max_concurrent = max(pool.size, 2)  # 最大并行轮次 = Cookie数量
+    round_executor = ThreadPoolExecutor(max_workers=max_concurrent, thread_name_prefix="round")
+
+    try:
+        while True:
+            with active_lock:
+                current_active = active_rounds[0]
+            if current_active < max_concurrent:
+                round_executor.submit(run_single_round)
+            else:
+                now_str = datetime.datetime.now().strftime('%H:%M:%S')
+                print(f"  [{now_str}] 已有 {current_active} 轮进行中（上限{max_concurrent}），跳过本次")
+            # 等待 interval 秒，支持 Enter 立即触发
+            start_time = time.time()
+            while time.time() - start_time < interval:
+                if platform.system() == "Windows":
+                    if msvcrt.kbhit():
+                        if msvcrt.getch() in [b'\r', b'\n']:
+                            print("\n手动触发新一轮！")
+                            break
+                else:
+                    readable, _, _ = select.select([sys.stdin], [], [], 0.1)
+                    if readable:
+                        sys.stdin.readline()
+                        print("\n手动触发新一轮！")
+                        break
+                time.sleep(0.1)
+
+    except KeyboardInterrupt:
+        print("\n程序被手动中断 (Ctrl+C)。等待进行中的轮次完成...")
+        round_executor.shutdown(wait=True)
+        webhook_executor.shutdown(wait=True)
+        print("再见！")
+
+
+def start_continuous_monitoring(targets_to_monitor, pool, fetch_sub=False, webhook_enabled=False):
+    """
+    双线并行监控：最新(mode=2) + 最热(mode=3) 同时循环扫描所有视频。
+    每条线连续取1页/视频，Cookie 池自动节流。无需手动设置间隔。
+    """
+    video_data = {}
+    state_lock = threading.Lock()
+
+    print("\n" + "=" * 20 + " 初始化监控数据 " + "=" * 20)
+    for oid, data in targets_to_monitor:
+        print(f"加载【{data['title']}】...")
+        video_data[oid] = {
+            'title': data['title'],
+            'seen_ids': db.load_seen_comments_for_video(oid),
+            'pushed_ids': db.load_pushed_comments_for_video(oid),
+        }
+        print(f"  已记录 {len(video_data[oid]['seen_ids'])} 条，已推送 {len(video_data[oid]['pushed_ids'])} 条")
+
+    filter_users = notifier.get_filter_users()
+    if filter_users:
+        print(f"用户筛选: {filter_users}")
+
+    webhook_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="webhook")
+
+    # ── 首次全量同步（标记为已读+已推送，不实际推送） ──
+    print("\n首次全量同步（建立基线，不推送）...")
+    for oid, vdata in video_data.items():
+        title = vdata['title']
+        print(f"  全量抓取【{title}】...")
+        all_comments = fetch_latest_comments(oid, pool, quick_mode=False)
+
+        all_rpids = [c['rpid_str'] for c in all_comments]
+        new_seen = [r for r in all_rpids if r not in vdata['seen_ids']]
+        new_pushed = [r for r in all_rpids if r not in vdata['pushed_ids']]
+
+        if new_seen:
+            db.add_comments_batch(new_seen, oid)
+            vdata['seen_ids'].update(new_seen)
+        if new_pushed:
+            db.add_pushed_comments_batch(new_pushed, oid)
+            vdata['pushed_ids'].update(new_pushed)
+
+        print(f"  【{title}】基线: {len(all_rpids)} 条评论已标记")
+
+    v_count = len(video_data)
+    eff = pool.min_interval / max(pool.size, 1)
+    cycle_est = v_count * eff
+    print(f"\n✅ 初始化完成！")
+    print(f"  {v_count}个视频 × 2条线 = {v_count * 2}请求/周期 ≈ {cycle_est * 2:.0f}s/周期")
+    print(f"  即每个视频约 {cycle_est * 2:.0f}s 检查一次最新+最热")
+    print(f"  子评论: {'开启（仅查新评论）' if fetch_sub else '关闭'}")
+    print("  按 Ctrl+C 退出\n")
+
+    # ── 评论处理函数 ──
+    def process_page(oid, vdata, comments, line_tag):
+        """处理一页评论：去重、筛选、可选子评论、推送。"""
+        if not comments:
+            return
+
+        title = vdata['title']
+        filtered = []
+        sub_count = 0
+
+        for comment in comments:
+            rpid = comment['rpid_str']
+            root_user = comment['member']['uname']
+
+            with state_lock:
+                is_new = rpid not in vdata['seen_ids']
+
+            if not filter_users or root_user in filter_users:
+                filtered.append(process_comment(comment))
+
+            # 只对新发现的主评论查子回复
+            if fetch_sub and is_new and comment.get('rcount', 0) > 0:
+                sub_replies = fetch_all_sub_replies(oid, rpid, pool)
+                for sub in sub_replies:
+                    sub_rpid = sub['rpid_str']
+                    sub_user = sub['member']['uname']
+                    if not filter_users or sub_user in filter_users:
+                        filtered.append(process_comment(sub, parent_user_name=root_user))
+                        sub_count += 1
+
+        if not filtered:
+            return
+
+        with state_lock:
+            new_rpids = [c['rpid'] for c in filtered if c['rpid'] not in vdata['seen_ids']]
+            if new_rpids:
+                db.add_comments_batch(new_rpids, oid)
+                vdata['seen_ids'].update(new_rpids)
+
+            unpushed = [c for c in filtered if c['rpid'] not in vdata['pushed_ids']]
+            if unpushed:
+                vdata['pushed_ids'].update(c['rpid'] for c in unpushed)
+
+        if new_rpids:
+            parts = [f"{len(new_rpids)}条新评论"]
+            if sub_count:
+                parts.append(f"{sub_count}条子评论")
+            now_str = datetime.datetime.now().strftime('%H:%M:%S')
+            print(f"  [{now_str}] [{line_tag}]【{title}】发现 {', '.join(parts)}")
+            for c in [c for c in filtered if c['rpid'] in new_rpids][:3]:
+                print(f"    [{c['user']}]: {c['message'][:40]}...")
+
+        if unpushed and webhook_enabled:
+            sorted_c = sorted(unpushed, key=lambda x: x['time'])
+            webhook_executor.submit(notifier.send_webhook_async, title, sorted_c, oid)
+
+    # ── 扫描工作线程 ──
+    turn_cond = threading.Condition()
+    next_mode_turn = 2
+
+    def wait_scan_turn(mode):
+        nonlocal next_mode_turn
+        with turn_cond:
+            while next_mode_turn != mode:
+                turn_cond.wait()
+
+    def finish_scan_turn(mode):
+        nonlocal next_mode_turn
+        with turn_cond:
+            next_mode_turn = 3 if mode == 2 else 2
+            turn_cond.notify_all()
+
+    def scan_worker(mode, line_name):
+        """一条扫描线：循环遍历所有视频，每个视频抓1页。"""
+        videos = list(video_data.items())
+        cycle = 0
+        while True:
+            cycle += 1
+            for oid, vdata in videos:
+                turn_finished = False
+                try:
+                    wait_scan_turn(mode)
+                    comments, top, _ = _fetch_comments_pages(
+                        oid, pool, mode=mode, max_pages=1, collect_top=(mode == 3)
+                    )
+                    finish_scan_turn(mode)
+                    turn_finished = True
+                    all_c = (top + comments) if mode == 3 else comments
+                    process_page(oid, vdata, all_c, line_name)
+                except Exception as e:
+                    if not turn_finished:
+                        finish_scan_turn(mode)
+                    print(f"  [{line_name}] 【{vdata['title']}】出错: {e}")
+
+            now_str = datetime.datetime.now().strftime('%H:%M:%S')
+            print(f"  [{now_str}] {line_name} 第{cycle}轮完成")
+
+    # ── 启动双线 ──
+    t_new = threading.Thread(target=scan_worker, args=(2, "最新"), daemon=True)
+    t_hot = threading.Thread(target=scan_worker, args=(3, "最热"), daemon=True)
+    t_new.start()
+    t_hot.start()
+
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        print("\n程序中断，等待推送完成...")
+        webhook_executor.shutdown(wait=True)
+        print("再见！")
+
+
 if __name__ == "__main__":
     try:
         import requests
@@ -658,39 +1006,30 @@ if __name__ == "__main__":
     targets = display_main_menu(pool)
 
     if targets:
-        # 设置请求间隔
-        cookie_count = pool.size
-        default_interval = 4
-        print(f"\n当前 Cookie 池: {cookie_count} 个账号")
-        try:
-            user_input = input(f"请输入请求间隔（秒，直接按 Enter 使用默认值 {default_interval}）: ").strip()
-            if user_input:
-                default_interval = max(1, float(user_input))
-        except ValueError:
-            print(f"输入无效，使用默认值 {default_interval}s")
-        pool.min_interval = float(default_interval)
-        interval_seconds = int(default_interval)
-        print(f"✅ 请求间隔: {pool.min_interval}s，Cookie轮换: {cookie_count}个")
+        cc = pool.size
+        eff = pool.min_interval / max(cc, 1)
+        print(f"\n── Cookie: {cc}个 | 冷却: {pool.min_interval:.0f}s | 翻页间隔: ≈{eff:.1f}s ──")
 
-        # vvv Webhook 开关逻辑 vvv
+        # 子评论
+        fetch_sub = input("抓取子评论? (y/N): ").strip().lower() == 'y'
+
+        # Webhook
         webhook_enabled = False
         if notifier.check_webhook_configured():
-            while True:
-                enable_choice = input("\n检测到 Webhook 配置文件，是否启用通知功能? (y/n): ").strip().lower()
-                if enable_choice == 'y':
-                    webhook_enabled = True
-                    print("✅ Webhook 通知已启用。")
-                    break
-                elif enable_choice == 'n':
-                    webhook_enabled = False
-                    print("❌ Webhook 通知已禁用。")
-                    break
-                else:
-                    print("输入无效，请输入 'y' 或 'n'。")
+            webhook_enabled = input("启用Webhook通知? (Y/n): ").strip().lower() != 'n'
+            print(f"  Webhook: {'✅ 已启用' if webhook_enabled else '❌ 已禁用'}")
         else:
-            print("\n提示：未找到有效的 'webhook_config.txt' 文件，Webhook 通知功能将保持禁用。")
-            print("如需启用，请创建该文件并在其中填入您的 Webhook URL。")
+            print("  Webhook: 未配置（如需启用请创建 webhook_config.txt）")
 
-        # 使用 Cookie 池进行监控
-        start_monitoring(targets, pool, interval_seconds, webhook_enabled)
+        # 模式选择
+        print(f"\n模式:")
+        print(f"  [1] 双线并行（最新+最热同时扫描，推荐）")
+        print(f"  [2] 顺序模式（一轮完成再下一轮）")
+        mode = input("选择（Enter=1）: ").strip()
+
+        if mode == '2':
+            interval = int(input(f"轮次间隔（秒，Enter=60）: ").strip() or "60")
+            start_monitoring(targets, pool, interval, webhook_enabled)
+        else:
+            start_continuous_monitoring(targets, pool, fetch_sub, webhook_enabled)
 
